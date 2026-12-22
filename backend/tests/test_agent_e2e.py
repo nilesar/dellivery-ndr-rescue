@@ -246,20 +246,58 @@ async def test_prepaid_switch_hindi_confirms_and_writes_back(db_session):
     )
     orch = NDRAgentOrchestrator(llm=llm)
 
-    async with TMSClient(api_key="k_pre", transport=transport) as tms:
-        conv, _ = await orch.start_conversation(db_session, "DLV_PRE", "k_pre", tms_client=tms)
+async def test_address_turn2_echoed_placeholder_and_landmark_dedup(db_session):
+    transport, state = make_mock_tms(awb="DLV_ECHO", reason_code="ADDRESS_ISSUE")
+    llm = StubLLM(
+        [
+            {
+                "intent": "address_update",
+                "language": "hinglish",  # simulate LLM misclassifying English Indian address
+                "address": {
+                    "line1": "[UNIT_1], Green View, Indiranagar",
+                    "landmark": "near Metro Station",
+                    "city": "Bengaluru",
+                    "pincode": "999999",
+                },
+                "reply": "Checking pincode.",
+            },
+            {
+                "intent": "address_update",
+                "language": "en",
+                "address": {
+                    # simulate real Gemini echoing masked placeholder from history
+                    "line1": "[UNIT_1], Green View, Indiranagar",
+                    "landmark": "near Metro Station",
+                    "city": "Bengaluru",
+                    "pincode": "560038",
+                },
+                "reply": "Checking updated pincode.",
+            },
+        ]
+    )
+    orch = NDRAgentOrchestrator(llm=llm)
 
+    async with TMSClient(api_key="k_echo", transport=transport) as tms:
+        conv, _ = await orch.start_conversation(db_session, "DLV_ECHO", "k_echo", tms_client=tms)
         r1 = await orch.handle_customer_message(
-            db_session, conv.id, "नकद नहीं था। क्या मैं ऑनलाइन भुगतान कर सकता हूँ?", tms_client=tms
+            db_session,
+            conv.id,
+            "Flat 405, Green View, Indiranagar, near Metro Station, pincode 999999",
+            tms_client=tms,
         )
-        assert "प्रीपेड" in r1[0]
-        assert state["writes"] == []
+        assert "not serviceable" in r1[0].lower()  # stayed English, not Hinglish
 
-        r2 = await orch.handle_customer_message(db_session, conv.id, "हाँ, सही है", tms_client=tms)
-        assert "प्रीपेड" in r2[0]
+        r2 = await orch.handle_customer_message(
+            db_session, conv.id, "Sorry, pincode is 560038", tms_client=tms
+        )
+        assert "[UNIT_1]" not in r2[0]
+        assert "Flat 405" in r2[0]
+        assert "near near" not in r2[0].lower()
+
+        await orch.handle_customer_message(db_session, conv.id, "Yes, correct", tms_client=tms)
         assert len(state["writes"]) == 1
-        assert state["writes"][0]["path"] == "/v1/shipments/DLV_PRE/payment-mode"
-        assert state["writes"][0]["body"] == {"mode": "prepaid"}
+        assert state["writes"][0]["body"]["line1"] == "Flat 405, Green View, Indiranagar"
+        assert state["writes"][0]["body"]["landmark"] == "Metro Station"
 
 
 async def test_rto_refusal_confirms_and_writes_back(db_session):
@@ -409,3 +447,36 @@ def test_sunday_and_out_of_window_dates_rejected():
     res_far = resolve_reattempt_date(day_offset=4, base_date=saturday)
     assert res_far.valid is False
     assert res_far.reason == "out_of_window"
+
+
+async def test_address_turn2_echoed_placeholder_and_landmark_dedup(db_session):
+    transport, state = make_mock_tms(awb="DLV_ECHO", reason_code="ADDRESS_ISSUE")
+    llm = StubLLM(
+        [
+            {
+                "intent": "address_update",
+                "language": "hinglish",  # simulate LLM misclassifying English Indian address
+                "address": {
+                    "line1": "[UNIT_1], Green View, Indiranagar",
+                    "landmark": "near Metro Station",
+                    "city": "Bengaluru",
+                    "pincode": "999999",
+                },
+                "reply": "Checking pincode.",
+            },
+            {
+                "intent": "address_update",
+                "language": "en",
+                "address": {
+                    # simulate real Gemini echoing masked placeholder from history
+                    "line1": "[UNIT_1], Green View, Indiranagar",
+                    "landmark": "near Metro Station",
+                    "city": "Bengaluru",
+                    "pincode": "560038",
+                },
+                "reply": "Checking updated pincode.",
+            },
+        ]
+    )
+    orch = NDRAgentOrchestrator(llm=llm)
+

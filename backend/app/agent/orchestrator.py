@@ -42,7 +42,9 @@ _SIMPLE_NO_RE = re.compile(
     r"^\s*(?:no|nope|wrong|incorrect|nahi|nahin|galat|गलत|नहीं|இல்லை|தவறு)\s*[!.।?]*\s*$",
     re.IGNORECASE,
 )
-
+_UNRESOLVED_PII_RE = re.compile(
+    r"\[(?:UNIT|PHONE|EMAIL|NAME|ADDR|CUSTOMER_NAME|EXISTING_ADDRESS)(?:_\d+)?\]"
+)
 
 def detect_language(text: str, fallback: str = "en") -> str:
     if not text or not text.strip():
@@ -538,9 +540,12 @@ class NDRAgentOrchestrator:
             parsed = masker.rehydrate_dict(llm_res.data)
             intent = str(parsed.get("intent") or "clarify").strip().lower()
             llm_lang = str(parsed.get("language") or lang).strip().lower()
-            if llm_lang in {"en", "hinglish", "hi", "ta"} and not _TAMIL_RE.search(customer_text) and not _DEVANAGARI_RE.search(customer_text):
-                lang = llm_lang
-                conv.language = lang
+            if llm_lang in {"en", "hinglish"} and not _TAMIL_RE.search(customer_text) and not _DEVANAGARI_RE.search(customer_text):
+                if llm_lang == "hinglish" and _HINGLISH_WORDS.search(customer_text):
+                      lang = "hinglish"
+                elif llm_lang == "en" and not _HINGLISH_WORDS.search(customer_text):
+                     lang = "en"
+            conv.language = lang
 
             # 5. ROUTE BASED ON EXTRACTED INTENT
             if intent == "abuse":
@@ -693,8 +698,21 @@ class NDRAgentOrchestrator:
         addr = parsed.get("address") or {}
         # Merge with any partial pending address collected on earlier turns
         prev = conv.pending_payload if conv.pending_action == "address_partial" and isinstance(conv.pending_payload, dict) else {}
-        line1 = (addr.get("line1") or prev.get("line1") or "").strip()
-        landmark = (addr.get("landmark") or prev.get("landmark") or "").strip()
+        cand_line1 = (addr.get("line1") or "").strip()
+        prev_line1 = (prev.get("line1") or "").strip()
+        if cand_line1 and not _UNRESOLVED_PII_RE.search(cand_line1):
+            line1 = cand_line1
+        elif prev_line1 and not _UNRESOLVED_PII_RE.search(prev_line1):
+            line1 = prev_line1
+        else:
+            line1 = ""
+
+        cand_landmark = (addr.get("landmark") or "").strip()
+        prev_landmark = (prev.get("landmark") or "").strip()
+        raw_landmark = (
+            cand_landmark if (cand_landmark and not _UNRESOLVED_PII_RE.search(cand_landmark)) else prev_landmark
+        )
+        landmark = re.sub(r"^\s*near\s+", "", raw_landmark, flags=re.IGNORECASE).strip()
         city = (addr.get("city") or prev.get("city") or shipment.address_city or "").strip()
         raw_pin = str(addr.get("pincode") or prev.get("pincode") or "").strip()
         pin_match = re.search(r"\b\d{6}\b", raw_pin)
