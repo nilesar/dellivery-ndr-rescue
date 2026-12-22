@@ -1,0 +1,68 @@
+{
+  "default": {
+    "tone": "polite, concise, helpful",
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"],
+    "languages": ["en", "hinglish", "hi", "ta"],
+    "support_contact": "Dellivery Support"
+  },
+  "boAt": {
+    "tone": "energetic, crisp, friendly",
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"],
+    "languages": ["en", "hinglish", "hi", "ta"],
+    "support_contact": "boAt & Dellivery Support"
+  },
+  "Bewakoof": {
+    "tone": "casual, warm, upbeat",
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"],
+    "languages": ["en", "hinglish", "hi", "ta"],
+    "support_contact": "Bewakoof Support"
+  },
+  "Wakefit": {
+    "tone": "calm, courteous, reassuring",
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"],
+    "languages": ["en", "hinglish", "hi", "ta"],
+    "support_contact": "Wakefit Delivery Desk"
+  },
+  "Plum": {
+    "tone": "warm, empathetic, polite",
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"],
+    "languages": ["en", "hinglish", "hi", "ta"],
+    "support_contact": "Plum Goodness Support"
+  },
+  "Mamaearth": {
+    "tone": "warm, caring, respectful",
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"],
+    "languages": ["en", "hinglish", "hi", "ta"],
+    "support_contact": "Mamaearth Support"
+  },
+  "Sugar Cosmetics": {
+    "tone": "chic, polite, concise",
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"],
+    "languages": ["en", "hinglish", "hi", "ta"],
+    "support_contact": "Sugar Cosmetics Support"
+  },
+  "Snitch": {
+    "tone": "modern, brisk, polite",
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"],
+    "languages": ["en", "hinglish", "hi", "ta"],
+    "support_contact": "Snitch Support"
+  },
+  "The Souled Store": {
+    "tone": "friendly, conversational, helpful",
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"],
+    "languages": ["en", "hinglish", "hi", "ta"],
+    "support_contact": "The Souled Store Support"
+  },
+  "Bombay Shaving Co": {
+    "tone": "professional, crisp, courteous",
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"],
+    "languages": ["en", "hinglish", "hi", "ta"],
+    "support_contact": "Bombay Shaving Co Support"
+  },
+  "Lenskart Lite": {
+    "tone": "professional, clear, reassuring",
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"],
+    "languages": ["en", "hinglish", "hi", "ta"],
+    "support_contact": "Lenskart Support"
+  }
+}

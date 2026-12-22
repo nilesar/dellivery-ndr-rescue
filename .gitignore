@@ -1,0 +1,11 @@
+.env
+.venv/
+*/.venv/
+*.db
+*.sqlite3
+__pycache__/
+*.pyc
+.pytest_cache/
+frontend/node_modules/
+frontend/dist/
+docs/_inspection_dump.txt
