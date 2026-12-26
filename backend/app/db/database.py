@@ -41,13 +41,15 @@ def _prepare_engine_url_and_args(raw_url: str) -> tuple[str, dict]:
 
 
 _db_url, _connect_args = _prepare_engine_url_and_args(settings.async_database_url)
+_engine_kwargs: dict = {
+    "echo": False,
+    "pool_pre_ping": True,
+    "connect_args": _connect_args,
+}
+if not _db_url.startswith("sqlite"):
+    _engine_kwargs["pool_recycle"] = 300
 
-engine = create_async_engine(
-    _db_url,
-    echo=False,
-    pool_pre_ping=True,
-    connect_args=_connect_args,
-)
+engine = create_async_engine(_db_url, **_engine_kwargs)
 
 AsyncSessionLocal = async_sessionmaker(
     bind=engine,
@@ -61,10 +63,14 @@ class Base(DeclarativeBase):
 
 
 async def init_db() -> None:
+    from app.auth.seed import seed_default_users
     from app.db import models  # noqa: F401
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+
+    async with AsyncSessionLocal() as session:
+        await seed_default_users(session)
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:

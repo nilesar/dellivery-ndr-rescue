@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.api.auth import router as auth_router
 from app.api.chat import router as chat_router
 from app.api.eval_hooks import router as eval_router
 from app.api.ops import router as ops_router
@@ -34,6 +35,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(auth_router)
 app.include_router(eval_router)
 app.include_router(ops_router)
 app.include_router(chat_router)

@@ -3,15 +3,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.orchestrator import NDRAgentOrchestrator
+from app.auth.deps import require_permission
 from app.config import get_settings
 from app.db.database import get_db
-from app.db.models import Conversation, Message, Shipment
+from app.db.models import Conversation, Message, Shipment, User
 
 router = APIRouter(prefix="/api/chat", tags=["customer-chat"])
 _orchestrator = NDRAgentOrchestrator()
@@ -27,20 +28,57 @@ class SendCustomerMessageRequest(BaseModel):
     text: str
 
 
+@router.get("/shipments/available")
+async def list_chat_shipments(
+    search: str | None = Query(default=None),
+    limit: int = Query(default=40, ge=1, le=100),
+    _user: User = Depends(require_permission("chat:access")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Minimal non-PII shipment index so Customer & Ops WhatsApp portals can pick or look up an AWB."""
+    shipments = (
+        await db.execute(select(Shipment).order_by(desc(Shipment.updated_at)).limit(limit))
+    ).scalars().all()
+    q = (search or "").strip().lower()
+    items = []
+    for s in shipments:
+        if q and q not in s.awb.lower() and q not in s.brand.lower():
+            continue
+        items.append(
+            {
+                "awb": s.awb,
+                "brand": s.brand,
+                "reason_code": s.reason_code,
+                "status": s.status,
+                "outcome_action": s.outcome_action,
+                "payment_mode": s.payment_mode,
+                "cod_amount": s.cod_amount,
+                "city": s.address_city,
+            }
+        )
+    return {"items": items, "count": len(items)}
+
+
 @router.post("/start")
 async def start_or_resume_chat(
     body: StartChatRequest,
+    _user: User = Depends(require_permission("chat:access")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    awb = body.awb.strip()
+    if not awb:
+        raise HTTPException(status_code=400, detail="AWB is required")
+
     if not body.force_new:
         existing = (
             await db.execute(
                 select(Conversation)
-                .where(Conversation.awb == body.awb)
+                .where(Conversation.awb == awb)
                 .order_by(desc(Conversation.created_at))
             )
         ).scalars().first()
         if existing:
+            shipment = await db.get(Shipment, existing.awb)
             msgs = (
                 await db.execute(
                     select(Message)
@@ -51,7 +89,12 @@ async def start_or_resume_chat(
             return {
                 "conversation_id": existing.id,
                 "awb": existing.awb,
+                "brand": shipment.brand if shipment else "Dellivery",
+                "reason_code": shipment.reason_code if shipment else "",
+                "payment_mode": shipment.payment_mode if shipment else "COD",
+                "cod_amount": shipment.cod_amount if shipment else 0.0,
                 "state": existing.state,
+                "language": existing.language,
                 "human_takeover": existing.human_takeover,
                 "opted_out": existing.opted_out,
                 "messages": [
@@ -69,7 +112,8 @@ async def start_or_resume_chat(
     if not api_key:
         raise HTTPException(status_code=400, detail="Missing TMS API key")
 
-    conv, replies = await _orchestrator.start_conversation(db, body.awb, api_key)
+    conv, _replies = await _orchestrator.start_conversation(db, awb, api_key)
+    shipment = await db.get(Shipment, conv.awb)
     msgs = (
         await db.execute(
             select(Message).where(Message.conversation_id == conv.id).order_by(Message.created_at)
@@ -78,7 +122,12 @@ async def start_or_resume_chat(
     return {
         "conversation_id": conv.id,
         "awb": conv.awb,
+        "brand": shipment.brand if shipment else "Dellivery",
+        "reason_code": shipment.reason_code if shipment else "",
+        "payment_mode": shipment.payment_mode if shipment else "COD",
+        "cod_amount": shipment.cod_amount if shipment else 0.0,
         "state": conv.state,
+        "language": conv.language,
         "human_takeover": conv.human_takeover,
         "opted_out": conv.opted_out,
         "messages": [
@@ -96,6 +145,7 @@ async def start_or_resume_chat(
 @router.get("/{conversation_id}")
 async def get_chat_messages(
     conversation_id: str,
+    _user: User = Depends(require_permission("chat:access")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     conv = await db.get(Conversation, conversation_id)
@@ -112,6 +162,8 @@ async def get_chat_messages(
         "awb": conv.awb,
         "brand": shipment.brand if shipment else "Dellivery",
         "reason_code": shipment.reason_code if shipment else "",
+        "payment_mode": shipment.payment_mode if shipment else "COD",
+        "cod_amount": shipment.cod_amount if shipment else 0.0,
         "state": conv.state,
         "language": conv.language,
         "human_takeover": conv.human_takeover,
@@ -132,6 +184,7 @@ async def get_chat_messages(
 async def post_customer_chat_message(
     conversation_id: str,
     body: SendCustomerMessageRequest,
+    _user: User = Depends(require_permission("chat:access")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     try:

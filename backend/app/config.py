@@ -32,6 +32,12 @@ class Settings(BaseSettings):
     poll_interval_seconds: int = 120
     enable_background_poller: bool = False
 
+    # Authentication & RBAC
+    session_ttl_hours: int = 72
+    seed_demo_users: bool = True
+    admin_email: str = "admin@dellivery.in"
+    admin_password: str = "Admin@123"
+
     @property
     def async_database_url(self) -> str:
         url = self.database_url.strip()

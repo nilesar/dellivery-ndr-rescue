@@ -5,16 +5,19 @@ from datetime import datetime, timezone
 from statistics import median
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.brand_config import list_brand_configs
 from app.agent.orchestrator import NDRAgentOrchestrator
+from app.auth.deps import extract_client_ip, record_audit_event, require_permission
+from app.auth.rbac import has_permission
+from app.auth.security import mask_name_for_viewer
 from app.config import get_settings
 from app.db.database import get_db
-from app.db.models import Conversation, Message, Shipment, TimelineEvent, WriteOutbox
+from app.db.models import Conversation, Message, Shipment, TimelineEvent, User, WriteOutbox
 from app.safety.pii_masker import mask_log_string
 from app.tms.client import TMSClient, TMSError
 from app.tms.idempotency import IdempotentTMSWriter
@@ -32,14 +35,21 @@ def _mask_phone(phone: str) -> str:
     return f"{'*' * (len(digits) - 4)}{digits[-4:]}"
 
 
+def _resolve_agent_name(body_name: str | None, user: User) -> str:
+    cleaned = (body_name or "").strip()
+    if cleaned and cleaned not in {"Ops Desk", "Fatima (NDR Desk)"}:
+        return cleaned
+    return f"{user.full_name}"
+
+
 class TakeoverRequest(BaseModel):
     enabled: bool = True
-    agent_name: str = "Ops Desk"
+    agent_name: str = ""
 
 
 class HumanReplyRequest(BaseModel):
     text: str
-    agent_name: str = "Ops Desk"
+    agent_name: str = ""
 
 
 class SyncTMSRequest(BaseModel):
@@ -63,9 +73,30 @@ class ManualWriteRequest(BaseModel):
 
 
 @router.get("/metrics")
-async def get_ops_metrics(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
-    shipments = (await db.execute(select(Shipment))).scalars().all()
-    conversations = (await db.execute(select(Conversation))).scalars().all()
+async def get_ops_metrics(
+    user: User = Depends(require_permission("ops:metrics")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    ship_stmt = select(Shipment)
+    if user.brand_scope:
+        ship_stmt = ship_stmt.where(Shipment.brand == user.brand_scope)
+    shipments = (await db.execute(ship_stmt)).scalars().all()
+
+    scoped_awbs = {s.awb for s in shipments}
+    if user.brand_scope:
+        conversations = (
+            (
+                await db.execute(
+                    select(Conversation).where(Conversation.awb.in_(scoped_awbs))
+                )
+            )
+            .scalars()
+            .all()
+            if scoped_awbs
+            else []
+        )
+    else:
+        conversations = (await db.execute(select(Conversation))).scalars().all()
 
     total_shipments = len(shipments)
     contacted = sum(1 for s in shipments if s.status != "open")
@@ -78,13 +109,17 @@ async def get_ops_metrics(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     rto_count = sum(1 for s in shipments if s.outcome_action == "rto")
     opted_out = sum(1 for s in shipments if s.outcome_action == "opt_out")
     escalated = sum(1 for s in shipments if s.status == "escalated")
+    human_takeover_active = sum(1 for c in conversations if c.human_takeover)
 
     resolution_seconds: list[float] = []
     total_cost_inr = 0.0
     total_tokens = 0
+    by_language: dict[str, int] = {}
     for c in conversations:
         total_cost_inr += float(c.estimated_cost_inr or 0.0)
         total_tokens += int((c.prompt_tokens or 0) + (c.completion_tokens or 0))
+        lang = c.language or "en"
+        by_language[lang] = by_language.get(lang, 0) + 1
         if c.resolved_at and c.created_at:
             delta = (c.resolved_at - c.created_at).total_seconds()
             if delta >= 0:
@@ -96,12 +131,15 @@ async def get_ops_metrics(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
 
     by_reason: dict[str, int] = {}
     by_outcome: dict[str, int] = {}
+    by_brand: dict[str, int] = {}
     for s in shipments:
         by_reason[s.reason_code] = by_reason.get(s.reason_code, 0) + 1
         key = s.outcome_action or "pending"
         by_outcome[key] = by_outcome.get(key, 0) + 1
+        by_brand[s.brand] = by_brand.get(s.brand, 0) + 1
 
     return {
+        "brand_scope": user.brand_scope,
         "total_shipments": total_shipments,
         "contacted": contacted,
         "resolved": resolved,
@@ -110,6 +148,7 @@ async def get_ops_metrics(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
         "rto_count": rto_count,
         "opted_out": opted_out,
         "escalated": escalated,
+        "human_takeover_active": human_takeover_active,
         "median_time_to_resolve_sec": median_resolve_sec,
         "total_llm_cost_inr": round(total_cost_inr, 4),
         "cost_per_rescued_inr": cost_per_rescued,
@@ -117,6 +156,8 @@ async def get_ops_metrics(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
         "total_tokens": total_tokens,
         "by_reason": by_reason,
         "by_outcome": by_outcome,
+        "by_brand": by_brand,
+        "by_language": by_language,
     }
 
 
@@ -127,19 +168,23 @@ async def list_shipments(
     brand: str | None = Query(default=None),
     search: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
+    user: User = Depends(require_permission("ops:read")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    can_view_pii = has_permission(user.role, "ops:view_unmasked_pii")
     stmt = select(Shipment).order_by(desc(Shipment.updated_at)).limit(limit)
     if status and status != "all":
         stmt = stmt.where(Shipment.status == status)
     if reason_code and reason_code != "all":
         stmt = stmt.where(Shipment.reason_code == reason_code)
-    if brand and brand != "all":
-        stmt = stmt.where(Shipment.brand == brand)
+
+    # Enforce brand_scope server-side for Brand Partner roles
+    effective_brand = user.brand_scope or (brand if brand and brand != "all" else None)
+    if effective_brand:
+        stmt = stmt.where(Shipment.brand == effective_brand)
 
     shipments = (await db.execute(stmt)).scalars().all()
 
-    # Load latest conversation per AWB
     awbs = [s.awb for s in shipments]
     conv_map: dict[str, Conversation] = {}
     if awbs:
@@ -169,7 +214,7 @@ async def list_shipments(
                 "attempt_no": s.attempt_no,
                 "payment_mode": s.payment_mode,
                 "cod_amount": s.cod_amount,
-                "customer_name": s.customer_name,
+                "customer_name": s.customer_name if can_view_pii else mask_name_for_viewer(s.customer_name),
                 "customer_phone_masked": _mask_phone(s.customer_phone),
                 "city": s.address_city,
                 "pincode": s.address_pincode,
@@ -186,14 +231,26 @@ async def list_shipments(
             }
         )
 
-    return {"items": items, "count": len(items)}
+    return {"items": items, "count": len(items), "brand_scope": user.brand_scope}
 
 
 @router.get("/shipments/{awb}")
-async def get_shipment_detail(awb: str, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+async def get_shipment_detail(
+    awb: str,
+    user: User = Depends(require_permission("ops:read")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
     shipment = await db.get(Shipment, awb)
     if not shipment:
         raise HTTPException(status_code=404, detail="Shipment not found")
+
+    if user.brand_scope and shipment.brand != user.brand_scope:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Access restricted to '{user.brand_scope}' shipments.",
+        )
+
+    can_view_pii = has_permission(user.role, "ops:view_unmasked_pii")
 
     convs = (
         await db.execute(
@@ -213,17 +270,18 @@ async def get_shipment_detail(awb: str, db: AsyncSession = Depends(get_db)) -> d
                 .order_by(Message.created_at)
             )
         ).scalars().all()
-        messages = [
-            {
-                "id": m.id,
-                "sender": m.sender,
-                "text": m.text,
-                "masked_text": m.masked_text,
-                "metadata": m.metadata_json,
-                "created_at": m.created_at.isoformat() if m.created_at else None,
-            }
-            for m in msg_rows
-        ]
+        for m in msg_rows:
+            safe_masked = m.masked_text or mask_log_string(m.text)
+            messages.append(
+                {
+                    "id": m.id,
+                    "sender": m.sender,
+                    "text": m.text if can_view_pii else safe_masked,
+                    "masked_text": safe_masked,
+                    "metadata": m.metadata_json,
+                    "created_at": m.created_at.isoformat() if m.created_at else None,
+                }
+            )
 
     timeline_rows = (
         await db.execute(
@@ -242,6 +300,7 @@ async def get_shipment_detail(awb: str, db: AsyncSession = Depends(get_db)) -> d
     ).scalars().all()
 
     return {
+        "pii_redacted": not can_view_pii,
         "shipment": {
             "awb": shipment.awb,
             "ndr_id": shipment.ndr_id,
@@ -251,11 +310,19 @@ async def get_shipment_detail(awb: str, db: AsyncSession = Depends(get_db)) -> d
             "attempt_no": shipment.attempt_no,
             "payment_mode": shipment.payment_mode,
             "cod_amount": shipment.cod_amount,
-            "customer_name": shipment.customer_name,
+            "customer_name": (
+                shipment.customer_name
+                if can_view_pii
+                else mask_name_for_viewer(shipment.customer_name)
+            ),
             "customer_phone_masked": _mask_phone(shipment.customer_phone),
             "address": {
-                "line1": shipment.address_line1,
-                "landmark": shipment.address_landmark,
+                "line1": (
+                    shipment.address_line1
+                    if can_view_pii
+                    else "[REDACTED — READ-ONLY ROLE]"
+                ),
+                "landmark": shipment.address_landmark if can_view_pii else None,
                 "city": shipment.address_city,
                 "pincode": shipment.address_pincode,
             },
@@ -313,12 +380,15 @@ async def get_shipment_detail(awb: str, db: AsyncSession = Depends(get_db)) -> d
 async def toggle_human_takeover(
     conversation_id: str,
     body: TakeoverRequest,
+    request: Request,
+    user: User = Depends(require_permission("ops:takeover")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     conv = await db.get(Conversation, conversation_id)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
+    actor_label = _resolve_agent_name(body.agent_name, user)
     conv.human_takeover = body.enabled
     if body.enabled and conv.state not in {"OPTED_OUT", "RESOLVED", "RTO"}:
         conv.state = "HUMAN_HANDOFF"
@@ -330,9 +400,22 @@ async def toggle_human_takeover(
             awb=conv.awb,
             event_type="human_takeover",
             actor="ops_human",
-            summary=f"Human takeover {'enabled' if body.enabled else 'released'} by {body.agent_name}",
-            details_json={"conversation_id": conv.id, "enabled": body.enabled},
+            summary=f"Human takeover {'enabled' if body.enabled else 'released'} by {actor_label}",
+            details_json={
+                "conversation_id": conv.id,
+                "enabled": body.enabled,
+                "operator_email": user.email,
+            },
         )
+    )
+    await record_audit_event(
+        db,
+        action="human_takeover",
+        summary=f"{'Enabled' if body.enabled else 'Released'} takeover on {conv.awb}",
+        user=user,
+        target=conv.awb,
+        ip_address=extract_client_ip(request),
+        details={"conversation_id": conv.id, "enabled": body.enabled},
     )
     await db.commit()
     return {"conversation_id": conv.id, "human_takeover": conv.human_takeover, "state": conv.state}
@@ -342,6 +425,7 @@ async def toggle_human_takeover(
 async def send_human_reply(
     conversation_id: str,
     body: HumanReplyRequest,
+    user: User = Depends(require_permission("ops:reply")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     conv = await db.get(Conversation, conversation_id)
@@ -350,6 +434,11 @@ async def send_human_reply(
     if conv.opted_out:
         raise HTTPException(status_code=400, detail="Customer opted out (STOP); cannot send messages")
 
+    text = body.text.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Message cannot be empty")
+
+    actor_label = _resolve_agent_name(body.agent_name, user)
     if not conv.human_takeover:
         conv.human_takeover = True
         conv.state = "HUMAN_HANDOFF"
@@ -357,9 +446,9 @@ async def send_human_reply(
     msg = Message(
         conversation_id=conv.id,
         sender="human",
-        text=body.text.strip(),
-        masked_text=mask_log_string(body.text.strip()),
-        metadata_json={"agent_name": body.agent_name},
+        text=text,
+        masked_text=mask_log_string(text),
+        metadata_json={"agent_name": actor_label, "operator_email": user.email},
     )
     db.add(msg)
     conv.last_message_at = datetime.now(timezone.utc)
@@ -368,7 +457,7 @@ async def send_human_reply(
             awb=conv.awb,
             event_type="human_reply_sent",
             actor="ops_human",
-            summary=f"Ops agent ({body.agent_name}) replied to customer",
+            summary=f"Ops agent ({actor_label}) replied to customer",
             details_json={"masked_text": msg.masked_text[:120]},
         )
     )
@@ -385,6 +474,7 @@ async def send_human_reply(
 @router.post("/conversations/{conversation_id}/remind")
 async def trigger_no_reply_reminder(
     conversation_id: str,
+    _user: User = Depends(require_permission("ops:remind")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     try:
@@ -397,6 +487,8 @@ async def trigger_no_reply_reminder(
 async def manual_tms_write(
     awb: str,
     body: ManualWriteRequest,
+    request: Request,
+    user: User = Depends(require_permission("ops:manual_write")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     shipment = await db.get(Shipment, awb)
@@ -414,18 +506,31 @@ async def manual_tms_write(
             if body.action == "reattempt":
                 if not body.date or not body.slot:
                     raise HTTPException(status_code=400, detail="date and slot required")
-                res = await writer.schedule_reattempt(awb, body.date, body.slot, "Manual ops reschedule", actor="ops_human")
+                res = await writer.schedule_reattempt(
+                    awb,
+                    body.date,
+                    body.slot,
+                    body.reason or f"Manual ops reschedule by {user.full_name}",
+                    actor="ops_human",
+                )
                 shipment.status = "resolved"
                 shipment.outcome_action = "reattempt"
+                shipment.outcome_payload = {"date": body.date, "slot": body.slot, "by": user.email}
             elif body.action == "prepaid":
                 res = await writer.switch_to_prepaid(awb, actor="ops_human")
                 shipment.payment_mode = "PREPAID"
                 shipment.status = "resolved"
                 shipment.outcome_action = "prepaid"
+                shipment.outcome_payload = {"by": user.email}
             elif body.action == "rto":
-                res = await writer.confirm_rto(awb, body.reason or "Manual ops RTO confirmation", actor="ops_human")
+                res = await writer.confirm_rto(
+                    awb,
+                    body.reason or f"Manual ops RTO confirmation by {user.full_name}",
+                    actor="ops_human",
+                )
                 shipment.status = "rto"
                 shipment.outcome_action = "rto"
+                shipment.outcome_payload = {"reason": body.reason, "by": user.email}
             else:
                 raise HTTPException(status_code=400, detail=f"Unsupported manual action: {body.action}")
         except TMSError as exc:
@@ -434,6 +539,16 @@ async def manual_tms_write(
     if convs:
         convs[0].state = "RTO" if body.action == "rto" else "RESOLVED"
         convs[0].resolved_at = datetime.now(timezone.utc)
+
+    await record_audit_event(
+        db,
+        action="manual_tms_write",
+        summary=f"Manual TMS '{body.action}' executed on {awb}",
+        user=user,
+        target=awb,
+        ip_address=extract_client_ip(request),
+        details={"action": body.action, "date": body.date, "slot": body.slot, "idempotency_key": res.idempotency_key},
+    )
     await db.commit()
     return {"ok": res.ok, "idempotency_key": res.idempotency_key, "reconciled": res.reconciled}
 
@@ -441,6 +556,8 @@ async def manual_tms_write(
 @router.post("/sync-tms")
 async def sync_ndrs_from_tms(
     body: SyncTMSRequest,
+    request: Request,
+    user: User = Depends(require_permission("ops:sync_tms")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     api_key = get_settings().tms_api_key
@@ -458,12 +575,24 @@ async def sync_ndrs_from_tms(
     for ndr in rows:
         await _orchestrator.upsert_shipment_from_tms(db, ndr)
         synced += 1
+
+    await record_audit_event(
+        db,
+        action="tms_sync",
+        summary=f"Synced {synced} NDRs from Dellivery TMS",
+        user=user,
+        ip_address=extract_client_ip(request),
+        details={"synced": synced, "fetched": len(rows)},
+    )
+    await db.commit()
     return {"synced": synced, "fetched": len(rows)}
 
 
 @router.post("/sandbox/create-ndr")
 async def create_live_sandbox_ndr(
     body: CreateSandboxNDRRequest,
+    request: Request,
+    user: User = Depends(require_permission("ops:create_ndr")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     api_key = get_settings().tms_api_key
@@ -488,12 +617,26 @@ async def create_live_sandbox_ndr(
             if ndr:
                 await _orchestrator.upsert_shipment_from_tms(db, ndr)
 
+    await record_audit_event(
+        db,
+        action="sandbox_ndr_created",
+        summary=f"Created live sandbox NDR {awb} ({body.reason_code}, {body.language})",
+        user=user,
+        target=awb,
+        ip_address=extract_client_ip(request),
+    )
+    await db.commit()
     return {"awb": awb, "conversation_id": conv_id, "opener": opener, "raw": created}
 
 
 @router.get("/brands")
-async def get_brands() -> dict[str, Any]:
-    return {"brands": list_brand_configs()}
+async def get_brands(
+    user: User = Depends(require_permission("brands:read")),
+) -> dict[str, Any]:
+    brands = list_brand_configs()
+    if user.brand_scope and user.brand_scope in brands:
+        return {"brands": {user.brand_scope: brands[user.brand_scope]}, "brand_scope": user.brand_scope}
+    return {"brands": brands, "brand_scope": user.brand_scope}
 
 
 @router.post("/webhooks/tms")
